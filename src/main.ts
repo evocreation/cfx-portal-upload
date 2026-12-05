@@ -1,12 +1,17 @@
 import * as core from '@actions/core'
 import puppeteer from 'puppeteer'
 import type { Browser, Page } from 'puppeteer'
-import FormData from 'form-data'
 import axios from 'axios'
 
-import { createReadStream, statSync } from 'fs'
+import { statSync } from 'fs'
+import { open } from 'fs/promises'
 import { basename } from 'path'
-import { ReUploadResponse, SSOResponseBody } from './types.js'
+import {
+  BeginUploadResponse,
+  ReUploadResponse,
+  SSOResponseBody,
+  UploadedPart
+} from './types.js'
 import {
   deleteIfExists,
   resolveAssetId,
@@ -113,9 +118,30 @@ export async function run(): Promise<void> {
     if (deleteOlderVersions) {
       core.info('Deleting older versions ...')
       const versions = await getAssetVersions(assetId, cookies)
+      if (!versions.some(version => version.id === uploadedVersionId)) {
+        throw new Error(
+          `Uploaded version ${uploadedVersionId} was not found in the asset version list; refusing to delete versions.`
+        )
+      }
+
       for (const v of versions) {
         if (v.id !== uploadedVersionId) {
-          await deleteAssetVersion(assetId, v.id, cookies)
+          try {
+            await deleteAssetVersion(assetId, v.id, cookies)
+          } catch (error) {
+            if (
+              axios.isAxiosError<{ error?: string }>(error) &&
+              error.response?.status === 409 &&
+              error.response.data?.error === 'cannot delete last version'
+            ) {
+              core.warning(
+                `CFX Portal refused to delete version ${v.id} because it is the last version. Stopping version cleanup.`
+              )
+              break
+            }
+
+            throw error
+          }
         }
       }
     }
@@ -323,14 +349,12 @@ async function startReupload(
   const stats = statSync(zipPath)
   const totalSize = stats.size
   const originalFileName = basename(zipPath)
-  const chunkCount = Math.ceil(totalSize / chunkSize)
 
   core.info('Starting upload ...')
 
   core.debug(`Total size: ${totalSize}`)
   core.debug(`Original file name: ${originalFileName}`)
-  core.debug(`Chunk size: ${chunkSize}`)
-  core.debug(`Chunk count: ${chunkCount}`)
+  core.debug(`Chunk size (ignored): ${chunkSize}`)
   core.debug(`Beta: ${beta}`)
   core.debug(`Version: ${version}`)
   core.debug(`Changelog: ${changelog}`)
@@ -338,12 +362,8 @@ async function startReupload(
   const reUploadResponse = await axios.post<ReUploadResponse>(
     getUrl('REUPLOAD', { id: assetId }),
     {
-      chunk_count: chunkCount,
-      chunk_size: chunkSize,
       name: originalFileName,
       original_file_name: originalFileName,
-      total_size: totalSize,
-
       release_candidate: beta,
       version: version,
       changelog: changelog
@@ -396,39 +416,76 @@ async function uploadZip(
     changelog
   )
 
-  let chunkIndex = 0
-
-  const stats = statSync(zipPath)
-  const totalSize = stats.size
-  const chunkCount = Math.ceil(totalSize / chunkSize)
-
-  const stream = createReadStream(zipPath, { highWaterMark: chunkSize })
-
-  for await (const chunk of stream) {
-    const form = new FormData()
-    form.append('chunk_id', chunkIndex)
-    form.append('chunk', chunk, {
-      filename: 'blob',
-      contentType: 'application/octet-stream'
-    })
-
-    await axios.post(
-      getUrl('UPLOAD_CHUNK', { id: assetIdReupload, version_id: versionId }),
-      form,
-      {
-        headers: {
-          ...form.getHeaders(),
-          Cookie: cookies
-        }
+  const totalSize = statSync(zipPath).size
+  const begin = await axios.post<BeginUploadResponse>(
+    getUrl('BEGIN_UPLOAD', {
+      id: assetIdReupload,
+      version_id: versionId
+    }),
+    { size: totalSize },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookies
       }
+    }
+  )
+
+  const parts = begin.data.parts ?? []
+  if (parts.length === 0) {
+    core.debug(JSON.stringify(begin.data))
+    throw new Error(
+      'Upload start returned no parts. See debug logs for more information.'
     )
-
-    core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
-
-    chunkIndex++
   }
 
-  await completeUpload(assetIdReupload, versionId, cookies)
+  const uploadedParts: UploadedPart[] = []
+  const file = await open(zipPath, 'r')
+
+  try {
+    for (const [index, part] of parts.entries()) {
+      const length = part.byte_range_end - part.byte_range_start
+      if (
+        !Number.isInteger(part.byte_range_start) ||
+        !Number.isInteger(part.byte_range_end) ||
+        part.byte_range_start < 0 ||
+        length < 0 ||
+        part.byte_range_end > totalSize
+      ) {
+        throw new Error(
+          `Upload part ${part.part_number} has an invalid byte range.`
+        )
+      }
+
+      const buffer = Buffer.alloc(length)
+      const { bytesRead } = await file.read(
+        buffer,
+        0,
+        length,
+        part.byte_range_start
+      )
+      if (bytesRead !== length) {
+        throw new Error(
+          `Could not read the complete byte range for upload part ${part.part_number}.`
+        )
+      }
+
+      const response = await fetch(part.url, { method: 'PUT', body: buffer })
+      const etag = response.headers.get('etag')
+      if (!response.ok || !etag) {
+        throw new Error(
+          `Upload of part ${part.part_number} failed: HTTP ${response.status}${etag ? '' : ', no ETag'}`
+        )
+      }
+
+      uploadedParts.push({ part_number: part.part_number, etag })
+      core.info(`Uploaded part ${index + 1}/${parts.length}`)
+    }
+  } finally {
+    await file.close()
+  }
+
+  await completeUpload(assetIdReupload, versionId, cookies, uploadedParts)
 
   return versionId
 }
@@ -443,13 +500,15 @@ async function uploadZip(
 async function completeUpload(
   assetId: number,
   versionId: number,
-  cookies: string
+  cookies: string,
+  uploadedParts: UploadedPart[]
 ): Promise<void> {
   await axios.post(
-    getUrl('COMPLETE_UPLOAD', { id: assetId, version_id: versionId }),
-    {},
+    getUrl('FINALIZE_UPLOAD', { id: assetId, version_id: versionId }),
+    { uploaded_parts: uploadedParts },
     {
       headers: {
+        'Content-Type': 'application/json',
         Cookie: cookies
       }
     }

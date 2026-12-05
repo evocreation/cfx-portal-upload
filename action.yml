@@ -49,7 +49,7 @@ inputs:
     description: 'Skip the upload and only go through the login process'
     required: false
   chunkSize:
-    description: 'The chunk size to split the file into'
+    description: 'Legacy input; CFX Portal now determines upload part sizes'
     required: false
     default: 2097152
 
